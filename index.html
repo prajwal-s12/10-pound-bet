@@ -10,7 +10,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800;900&family=Instrument+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
-<link rel="stylesheet" href="pd.css?v=1">
+<link rel="stylesheet" href="pd.css?v=2">
 <style>
 /* Layout: a bookmaker's bet slip as the daily to-do, with the "you owe" tenner beside it; progress and ledger as tabs. */
 :root {
@@ -407,11 +407,12 @@ main { padding-block: 24px 64px; }
 <div id="toastRoot"></div>
 
 <script src="config.js"></script>
+<script src="email/core.js?v=1"></script>
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, updateProfile, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc as fdoc, collection as fcol, query as fquery, orderBy as forderBy, limit as flimit, getDoc, getDocs, setDoc, deleteDoc, onSnapshot as fsnap } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
-import { initPD } from "./pd.js?v=1";
+import { initPD } from "./pd.js?v=2";
 (() => {
 "use strict";
 const STAKE = 10, REWARD = 1;
@@ -553,7 +554,7 @@ const needsReason = d => d.settled && d.outcome === "lost" && d.tasks.some(t => 
 
 function settlePast() {
   for (const [k, d] of Object.entries(S.days)) {
-    if (k < S.todayKey && !d.settled) {
+    if (k < S.todayKey && !d.settled && !PD.holdSettle(k)) { // Grow may hold a slip until a check-in's grace period ends
       d.settled = true; d.stake = STAKE; d.reward = REWARD; d.settledAt = Date.now();
       const live = counted(d);
       d.outcome = !live.length ? "void" : live.every(t => t.done) ? "won" : "lost";
@@ -1303,7 +1304,7 @@ async function loadApp(uid) {
   who.querySelector("img").src = S.me.avatarUrl;
 
   await PD.load(uid); // never throws: on failure Grow shows an error and the slip carries on as before
-  settlePast(); PD.onSettled(); ensureToday(); PD.syncSlip();
+  PD.syncSlip(); settlePast(); PD.onSettled(); ensureToday(); PD.syncSlip();
   S.lastOutcome = liveOutcome(S.days[S.todayKey]);
   render();
   nextInQueue();
@@ -1328,13 +1329,16 @@ async function loadApp(uid) {
     if (changed && !sheet) render();
   }, () => {});
 
+  let heldTick = 0;
   setInterval(() => {
     const cd = $("#countdown"); if (cd) cd.textContent = timeLeft();
     const k = dkey();
     if (k !== S.todayKey) {
-      S.todayKey = k; settlePast(); PD.onSettled(); ensureToday(); PD.syncSlip(); scheduleBoard();
+      S.todayKey = k; PD.syncSlip(); settlePast(); PD.onSettled(); ensureToday(); PD.syncSlip(); scheduleBoard();
       S.lastOutcome = liveOutcome(S.days[k]); render();
       if (!sheet) nextInQueue();
+    } else if (++heldTick % 60 === 0 && Object.keys(S.days).some(x => x < k && !S.days[x].settled)) {
+      PD.syncSlip(); settlePast(); render(); if (!sheet) nextInQueue(); // a held slip settles once its grace period is over
     }
   }, 1000);
 }

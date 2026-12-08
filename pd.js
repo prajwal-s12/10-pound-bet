@@ -3,7 +3,9 @@
 // Data lives under users/{uid}/pd/{settings|library}, users/{uid}/pdDays/{YYYY-MM-DD} and users/{uid}/pdWeeks/{YYYY-Www}.
 // Habits the player opts into become managed tasks on that day's existing £10 slip; nothing here adds a new penalty.
 
-export const BET_HABITS = ["affirmations", "meditation", "mobility"];
+export const BET_HABITS = ["affirmations", "meditation", "mobility", "checkins", "morning", "evening"];
+const EMAIL_HABITS = ["checkins", "morning", "evening"];
+const CORE = window.CORE; // email/core.js: schedule, questions and validation shared with the Apps Script
 const CAL_DAYS = 7;
 
 const AFFIRMATIONS_2023 = [
@@ -96,7 +98,9 @@ const ROUTINES = [
 const MOODS = ["Very low", "Low", "Okay", "Good", "Great"];
 const PAUSE_MODES = [["", "Off"], ["vacation", "Vacation"], ["illness", "Illness"], ["pause", "Temporary pause"]];
 const REST_REASONS = ["Planned rest day", "Sore / recovering", "Pain or injury", "Unwell", "Other"];
-const HABIT_NAME = { affirmations: "Affirmations", meditation: "Meditation", mobility: "Mobility" };
+const HABIT_NAME = { affirmations: "Affirmations", meditation: "Meditation", mobility: "Mobility", checkins: "Check-ins", morning: "Morning intention", evening: "Evening reflection" };
+const KIND_NAME = { morning: "Morning", checkin: "Check-in", evening: "Evening", manual: "Check-in" };
+const EMAIL_SETUP_URL = "https://github.com/prajwal-s12/10-pound-bet/blob/main/email/README.md";
 
 export function initPD(api) {
   const { S, esc, rid, dkey, parseKey, addDays, fmtDay, toast } = api;
@@ -104,6 +108,7 @@ export function initPD(api) {
   const P = {
     loaded: false, error: null, uid: null, refs: {},
     settings: null, library: null, days: {}, weeks: {},
+    checkins: {}, emailStatus: null, emailError: null,
     sub: "today", timer: null, routine: null, editRoutine: null, editEx: null, editAff: false,
     medPick: null, logOpen: null, armed: null, speaking: false, ac: null, tick: null, deferRender: false
   };
@@ -139,7 +144,9 @@ export function initPD(api) {
       med: tgt(s.med, [2, 10, 20]), mob: tgt(s.mob, [5, 15, 30]),
       medDefault: { mode: (s.medDefault && s.medDefault.mode) || "breath", bells: !(s.medDefault && s.medDefault.bells === false) },
       bet, pause: { mode: (s.pause && s.pause.mode) || "", from: (s.pause && s.pause.from) || "", to: (s.pause && s.pause.to) || "", reason: (s.pause && s.pause.reason) || "" },
-      privacy: !!s.privacy, ttsRate: typeof s.ttsRate === "number" ? s.ttsRate : 0.85
+      privacy: !!s.privacy, ttsRate: typeof s.ttsRate === "number" ? s.ttsRate : 0.85,
+      email: { enabled: !!(s.email && s.email.enabled), confirm: !!(s.email && s.email.confirm), revokedBefore: (s.email && s.email.revokedBefore) || 0 },
+      days: s.days && typeof s.days === "object" ? s.days : {}, ckRate: clampInt(s.ckRate, 25, 100, 75)
     };
   }
   function normLibrary(l) {
@@ -194,25 +201,45 @@ export function initPD(api) {
     if (p) return PAUSE_MODES.find(m => m[0] === p.mode)[1] + (p.reason ? `: ${p.reason}` : "");
     if (d && d.excused[h]) return d.excused[h];
     if (h === "mobility" && d && d.rest) return d.rest.reason;
+    if (EMAIL_HABITS.includes(h)) { // technical failures and unsent emails never count against you
+      if (h === "checkins") { if (k < todayK() && !ckNeed(k).total) return "No check-in emails were sent"; }
+      else {
+        const c = ckOf(k).find(x => x.kind === h);
+        if (c && c.status === "excused") return c.excuse || "Email failed to send";
+        if (!c && k < todayK()) return `No ${h} email was sent`;
+      }
+    }
     return null;
   }
-  function doneOn(h, k) {
-    const d = peek(k);
-    if (h === "affirmations") return !!(d && d.aff.done);
-    if (h === "meditation") return medMins(k) >= P.settings.med.min;
-    if (h === "mobility") return mobMins(k) >= P.settings.mob.min;
+  /* check-ins (written by the Apps Script, or in the app) */
+  const ckOf = k => Object.values(P.checkins).filter(c => c.date === k);
+  const ckOnTime = c => CORE.isAnswered(c) && !!c.submittedAt && c.submittedAt <= (c.scheduledAt || 0) + P.settings.grace * 60000;
+  function ckNeed(k) {
+    const all = ckOf(k).filter(c => c.kind !== "manual"), sched = all.filter(c => c.status !== "excused");
+    let total = sched.length;
+    if (k === todayK() && P.settings.email.enabled && !pausedOn(k)) total = Math.max(total, CORE.schedule(P.settings, k).length - (all.length - sched.length));
+    return { sched, total, need: Math.ceil(total * P.settings.ckRate / 100) };
+  }
+  // strict = on time only (what the bet uses): late logs and answers after the grace period still show as "Completed late".
+  function doneOn(h, k, strict) {
+    const d = peek(k), mins = arr => arr.filter(x => !strict || !x.late).reduce((a, x) => a + x.mins, 0);
+    if (h === "affirmations") return !!(d && d.aff.done && !(strict && d.aff.late));
+    if (h === "meditation") return !!d && mins(d.med) >= P.settings.med.min;
+    if (h === "mobility") return !!d && mins(d.mob) >= P.settings.mob.min;
+    if (h === "checkins") { const n = ckNeed(k); return n.need > 0 && n.sched.filter(c => strict ? ckOnTime(c) : CORE.isAnswered(c)).length >= n.need; }
+    if (h === "morning" || h === "evening") { const c = ckOf(k).find(x => x.kind === h && x.status !== "excused"); return !!c && (strict ? ckOnTime(c) : CORE.isAnswered(c)); }
     return false;
   }
   // upcoming | pending | done | late | missed | excused | none (before tracking started)
   function statusOf(h, k) {
     if (k > todayK()) return "upcoming";
-    if (doneOn(h, k)) {
-      const d = peek(k);
-      const late = h === "affirmations" ? d.aff.late : (h === "meditation" ? d.med : d.mob).every(s => s.late);
-      return late ? "late" : "done";
-    }
+    if (doneOn(h, k, true)) return "done";
+    if (doneOn(h, k, false)) return "late";
     if (excuseOf(h, k)) return "excused";
-    if (k === todayK()) return "pending";
+    if (k === todayK()) {
+      const c = (h === "morning" || h === "evening") && ckOf(k).find(x => x.kind === h);
+      return c && Date.now() > c.scheduledAt + P.settings.grace * 60000 ? "missed" : "pending";
+    }
     if (k < P.settings.startDay) return "none";
     return "missed";
   }
@@ -259,20 +286,29 @@ export function initPD(api) {
   /* ---------- the £10 slip ---------- */
   function betRule(h) { return P.settings.bet[h]; }
   function countsOn(h, k) { const b = betRule(h); return !!(b.start && k >= b.start && (!b.offFrom || k < b.offFrom)); }
-  const slipText = h => h === "affirmations" ? "Read my affirmations aloud" : h === "meditation" ? `Meditate ${P.settings.med.min}+ min` : `Mobility ${P.settings.mob.min}+ min`;
+  const slipText = h => ({
+    affirmations: "Read my affirmations aloud", meditation: `Meditate ${P.settings.med.min}+ min`, mobility: `Mobility ${P.settings.mob.min}+ min`,
+    checkins: `Answer ${P.settings.ckRate}% of check-ins on time`, morning: "Morning intention on time", evening: "Evening reflection on time"
+  })[h];
+  // Keep Grow-managed slip tasks in step: today's slip (creating tasks) and any earlier slip not yet settled (updating only).
   function syncSlip() {
     if (!P.loaded) return false;
-    const k = todayK();
+    let dirty = false;
+    for (const k of Object.keys(S.days)) if (k < todayK() && !S.days[k].settled && S.days[k].tasks.some(t => t.pd)) dirty = syncDay(k, false) || dirty;
+    return syncDay(todayK(), true) || dirty;
+  }
+  function syncDay(k, create) {
     const habits = BET_HABITS.filter(h => countsOn(h, k));
     const existing = S.days[k];
     if (existing && existing.settled) return false;
+    if (!existing && !create) return false;
     if (!habits.length && !(existing && existing.tasks.some(t => t.pd))) return false;
-    const d = api.today();
+    const d = create ? api.today() : existing;
     let dirty = false;
     for (const h of habits) {
       let t = d.tasks.find(x => x.pd === h);
-      if (!t) { t = { id: rid(), text: slipText(h), done: false, pd: h }; d.tasks.push(t); dirty = true; }
-      const done = doneOn(h, k), exc = done ? null : excuseOf(h, k);
+      if (!t) { if (!create) continue; t = { id: rid(), text: slipText(h), done: false, pd: h }; d.tasks.push(t); dirty = true; }
+      const done = doneOn(h, k, true), exc = done ? null : excuseOf(h, k);
       if (t.text !== slipText(h)) { t.text = slipText(h); dirty = true; }
       if (t.done !== done) { t.done = done; dirty = true; }
       if (t.missed) { t.missed = false; delete t.reason; delete t.reasonTag; dirty = true; }
@@ -281,6 +317,14 @@ export function initPD(api) {
     }
     if (dirty) api.saveDay(k);
     return dirty;
+  }
+  // Don't settle a slip with email habits until its last check-in's grace period is over.
+  function holdSettle(k) {
+    if (!P.loaded) return false;
+    const d = S.days[k];
+    if (!d || !d.tasks.some(t => EMAIL_HABITS.includes(t.pd))) return false;
+    const last = Math.max(0, ...ckOf(k).map(c => c.scheduledAt || 0));
+    return Date.now() < Math.max(parseKey(shift(k, 1)).getTime(), last) + P.settings.grace * 60000;
   }
   function setBet(h, on) {
     const b = betRule(h), t = todayK(), tomorrow = shift(t, 1);
@@ -315,19 +359,42 @@ export function initPD(api) {
 
   /* ---------- check-in schedule (used by the email service in the next milestone) ---------- */
   const toMin = s => { const [h, m] = String(s).split(":").map(Number); return h * 60 + (m || 0); };
-  function slots() {
-    const w = toMin(P.settings.wake), b = toMin(P.settings.bed), out = [];
-    const end = b > w ? b : b + 1440;
-    for (let m = w; m < end; m += P.settings.interval) out.push(m);
-    return out;
-  }
+  const nowMin = () => { const n = new Date(); return n.getHours() * 60 + n.getMinutes(); };
   function nextCheckIn() {
-    const now = new Date(), nowM = now.getHours() * 60 + now.getMinutes();
-    const s = slots().map(m => m % 1440).sort((a, b) => a - b);
-    const n = s.find(m => m > nowM);
-    const m = n ?? s[0];
-    const lbl = `${String(Math.floor(m / 60)).padStart(2, "0")}:${String(m % 60).padStart(2, "0")}`;
-    return n == null ? `tomorrow ${lbl}` : lbl;
+    const n = CORE.nextSlot(P.settings, todayK(), nowMin());
+    if (!n) return "none planned";
+    return (n.date === todayK() ? "" : n.date === shift(todayK(), 1) ? "tomorrow " : fmtDay(n.date) + " ") + n.slot;
+  }
+  const emailReady = () => P.settings.email.enabled && !!(P.emailStatus && P.emailStatus.setupAt);
+  function emailLine() {
+    const st = P.emailStatus;
+    if (P.emailError) return "Email data can't load yet: publish the updated Firestore rules.";
+    if (!P.settings.email.enabled) return "Email check-ins are off.";
+    if (!st || !st.setupAt) return "Waiting for the Apps Script to connect (see setup).";
+    if (st.ok === false) return `Email problem at ${hhmm(st.lastRun)}: ${st.error || "unknown error"}`;
+    const age = Date.now() - (st.lastRun || 0);
+    return age > 45 * 60000 ? `The Apps Script hasn't run since ${st.lastRun ? fmtDay(dkey(new Date(st.lastRun))) + " " + hhmm(st.lastRun) : "setup"}. Check its trigger.` : `Email connected · checked ${hhmm(st.lastRun)}`;
+  }
+
+  /* ---------- email inbox: habit completions and plans that arrived by email or the web form ---------- */
+  function applyInbox(items) {
+    const touched = new Set();
+    for (const it of items) {
+      const k = it.date;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(k || "")) {
+        const d = day(k), at = it.submittedAt || Date.now(), late = dkey(new Date(at)) > k;
+        if (it.type === "aff" && !d.aff.done) d.aff = { ...d.aff, done: true, at, late, via: it.source };
+        if (it.type === "med" && it.mins > 0 && !d.med.some(x => x.id === it.id)) d.med.push({ id: it.id, mode: "email", mins: it.mins, secs: it.mins * 60, at, source: it.source, late, before: null, after: null, reflect: null });
+        if (it.type === "mob" && it.mins > 0 && !d.mob.some(x => x.id === it.id)) d.mob.push({ id: it.id, routine: null, name: it.source === "web" ? "Logged on the web form" : "Logged by email", mins: it.mins, secs: it.mins * 60, at, source: it.source, late, note: "" });
+        if (it.type === "promise" && it.text && !d.promises.some(x => x.id === it.id)) d.promises.push({ id: it.id, text: it.text, kind: "promise", status: "open", at, doneAt: null, via: it.source });
+        if (it.type === "challenge" && it.text && !d.challenge) d.challenge = { text: it.text, status: "open", at, doneAt: null, grew: "" };
+        touched.add(k);
+      }
+      const ref = P.refs.inbox.doc(it.id);
+      setTimeout(() => ref.delete().catch(() => {}), 4000); // after the day record has been written
+    }
+    touched.forEach(k => saveDay(k));
+    if (touched.size) { syncSlip(); draw(true); }
   }
 
   /* ---------- sound and speech ---------- */
@@ -488,6 +555,26 @@ export function initPD(api) {
         ${sheet.reason === "Pain or injury" ? `<p class="pd-warn">If pain is sharp, persistent or getting worse, rest and consider seeing a physio or doctor before stretching that area again.</p>` : ""}
         <div class="acts"><button class="btn ghost" data-pd="sheetClose">Cancel</button><button class="btn accent" data-pd="restSave" ${sheet.reason ? "" : "disabled"}>Take a rest day</button></div>`;
     }
+    if (sheet.type === "ck") {
+      const v = sheet.data, kind = sheet.kind, qs = kind === "morning" ? CORE.MORNING_QS : kind === "evening" ? CORE.EVENING_QS : [];
+      const ta = (key, q, val, rows = 2) => `<div class="pd-q"><label for="pdck-${key}">${esc(q)}</label><textarea id="pdck-${key}" data-ck="${key}" rows="${rows}" maxlength="2000">${esc(val || "")}</textarea></div>`;
+      const tm = v.thoughtMode || "recorded";
+      body = `<h2>${kind === "morning" ? "Morning" : kind === "evening" ? "Evening reflection" : "Check-in"}${sheet.slot ? ` · ${esc(sheet.slot)}` : ""}</h2>
+        <p class="sub">Short answers are fine. Only mood, emotions and a thought matter for a quick check-in; everything else is optional.</p>
+        ${qs.map(q => ta(q[0], q[2], v[q[0]])).join("")}
+        <div class="pd-q"><label>How am I feeling right now?</label>${moodRow("ckMood", v.mood)}</div>
+        <div class="pd-q"><label>What emotions am I experiencing?</label><div class="pd-chips" style="margin:0">${CORE.EMOTIONS.map(e => `<button type="button" class="pd-chip" data-pd="ckEmo" data-v="${esc(e)}" aria-pressed="${(v.emotions || []).includes(e)}">${esc(e)}</button>`).join("")}</div>
+          <input id="pdck-custom" data-ck="customEmotions" maxlength="200" placeholder="Other emotions, comma-separated" value="${esc((v.customEmotions || []).join(", "))}"></div>
+        <div class="pd-q"><label for="pdck-thought">What thoughts are occupying my mind?</label><textarea id="pdck-thought" data-ck="thought" rows="2" maxlength="2000" ${tm === "recorded" ? "" : "disabled"}>${esc(v.thought || "")}</textarea>
+          <div class="pd-chips" style="margin:6px 0 0">${[["recorded", "Record it"], ["none", "No notable thought"], ["declined", "Rather not say"]].map(([m, l]) => `<button type="button" class="pd-chip" data-pd="ckMode" data-v="${m}" aria-pressed="${tm === m}">${l}</button>`).join("")}</div></div>
+        <details class="pd-more" ${v.reframePrompts && Object.keys(v.reframePrompts).length ? "open" : ""}><summary>This is a difficult thought: optional prompts</summary>
+          <p class="muted pd-small">Only if it helps. Difficult emotions are valid, and nothing here needs a positive answer. Your original thought is kept alongside any reframe.</p>
+          ${CORE.REFRAME_QS.map(q => ta("rf_" + q[0], q[1], (v.reframePrompts || {})[q[0]])).join("")}</details>
+        ${kind === "morning" || kind === "evening" ? "" : `<details class="pd-more"><summary>More questions (optional)</summary>
+          ${CORE.CHECKIN_QS.slice(3, 9).map(q => ta(q[0], q[2], v[q[0]])).join("")}
+          <div class="pd-q"><label>How do I feel after completing this exercise?</label>${moodRow("ckAfter", v.after)}</div></details>`}
+        <div class="acts"><button class="btn ghost" data-pd="sheetClose">Cancel</button><button class="btn accent" data-pd="ckSave">Save</button></div>`;
+    }
     if (sheet.type === "excuse") {
       body = `<h2>Excuse ${esc(HABIT_NAME[sheet.h])} today</h2>
         <p class="sub">Use this for genuine limits like illness, travel or a technical problem. Excused days are left out of your consistency and can't lose your bet. They're listed in your history.</p>
@@ -495,7 +582,7 @@ export function initPD(api) {
         <div class="acts"><button class="btn ghost" data-pd="sheetClose">Cancel</button><button class="btn accent" data-pd="excuseSave">Excuse today</button></div>`;
     }
     root.innerHTML = `<div class="scrim pd-scrim" data-pd="scrim"><div class="sheet" role="dialog" aria-modal="true">${body}</div></div>`;
-    const f = root.querySelector("textarea, input, .pd-mood"); if (f && sheet.type !== "medReflect") f.focus();
+    const f = root.querySelector("textarea, input, .pd-mood"); if (f && sheet.type !== "medReflect" && sheet.type !== "ck") f.focus();
   }
 
   /* ---------- rendering ---------- */
@@ -551,7 +638,7 @@ export function initPD(api) {
       ["affirmations", "Affirmations read aloud", statusOf("affirmations", k)],
       ["meditation", `Meditation · ${medMins(k)}/${s.med.min} min`, statusOf("meditation", k)],
       ["mobility", `Mobility · ${mobMins(k)}/${s.mob.min} min`, statusOf("mobility", k)]
-    ];
+    ].concat(s.email.enabled ? [["checkins", "Check-ins", statusOf("checkins", k)]] : []);
     const prom = d.promises.map(p => promiseState(p, k));
     const counted = items.filter(i => i[2] !== "excused");
     const doneN = counted.filter(i => i[2] === "done" || i[2] === "late").length + prom.filter(x => x === "kept").length + (d.challenge && d.challenge.status === "done" ? 1 : 0);
@@ -607,18 +694,40 @@ export function initPD(api) {
         <div class="card">
           <div class="hd"><h3>Your £10 bet</h3><button class="linkbtn" data-pd="goSlip">Open slip</button></div>
           <p class="pd-small" style="margin:0 0 10px">${esc(slipState)}</p>
-          <ul class="pd-list">${BET_HABITS.map(h => `<li><span>${HABIT_NAME[h]}</span><span class="muted pd-small">${esc(betLine(h))}</span></li>`).join("")}</ul>
+          <ul class="pd-list">${BET_HABITS.filter(h => !EMAIL_HABITS.includes(h) || betRule(h).on || betRule(h).offFrom).map(h => `<li><span>${HABIT_NAME[h]}</span><span class="muted pd-small">${esc(betLine(h))}</span></li>`).join("")}</ul>
           <button class="linkbtn pd-small" data-pd="sub" data-s="settings">Choose what's on the line</button>
         </div>
-        <div class="card">
-          <div class="hd"><h3>Next check-in</h3><span class="mono pd-small">${esc(nextCheckIn())}</span></div>
-          <p class="muted pd-small" style="margin:0">Every ${s.interval / 60} h from ${esc(s.wake)} to ${esc(s.bed)} (${esc(s.tz)}). Email check-ins and the morning and evening emails start once the email service is connected.</p>
-        </div>
+        ${checkinCard(k)}
         <div class="card">
           <div class="hd"><h3>Self-trust · 30 days</h3></div>
           ${selfTrustBlock()}
         </div>
       </div>
+    </div>`;
+  }
+  function ckRows(k) {
+    const docs = ckOf(k), seen = new Set(), rows = [];
+    const sched = P.settings.email.enabled && !pausedOn(k) ? CORE.schedule(P.settings, k) : [];
+    for (const sl of sched) {
+      const c = P.checkins[sl.id]; seen.add(sl.id);
+      rows.push({ id: sl.id, slot: sl.slot, kind: sl.kind, c, at: c ? c.scheduledAt : parseKey(k).getTime() + sl.min * 60000 });
+    }
+    for (const c of docs) if (!seen.has(c.id)) rows.push({ id: c.id, slot: c.slot || (c.scheduledAt ? hhmm(c.scheduledAt) : ""), kind: c.kind, c, at: c.scheduledAt || c.submittedAt || 0 });
+    return rows.sort((a, b) => a.at - b.at).map(r => {
+      const st = r.c ? (r.c.kind === "manual" ? "done" : CORE.statusFor(r.c, Date.now(), P.settings.grace)) : (r.at > Date.now() ? "upcoming" : "pending");
+      return { ...r, st };
+    });
+  }
+  function checkinCard(k) {
+    const rows = ckRows(k), latest = Object.values(P.checkins).filter(c => c.mood).sort((a, b) => (b.submittedAt || 0) - (a.submittedAt || 0))[0];
+    const emo = c => [...(c.emotions || []), ...(c.customEmotions || [])].slice(0, 3).join(", ");
+    return `<div class="card">
+      <div class="hd"><h3>Check-ins</h3><button class="btn small ghost" data-pd="ckNew">Check in now</button></div>
+      <p class="muted pd-small" style="margin:0 0 6px">Next: <b class="mono pd-ink">${esc(nextCheckIn())}</b> · ${esc(emailLine())}</p>
+      ${latest ? `<p class="pd-small" style="margin:0 0 6px">Latest: mood <b>${latest.mood}/5</b>${emo(latest) ? ` · ${esc(emo(latest))}` : ""} <span class="muted">(${latest.date === k ? hhmm(latest.submittedAt) : fmtDay(latest.date)})</span></p>` : ""}
+      ${rows.length ? `<ul class="pd-list">${rows.map(r => `<li data-id="${r.id}"><span><span class="mono">${esc(r.slot)}</span> ${KIND_NAME[r.kind] || "Check-in"}${r.c && r.c.mood ? ` <span class="muted pd-small">mood ${r.c.mood}</span>` : ""}</span>
+        <span class="pd-pacts">${pill(r.st)}${r.st === "upcoming" ? "" : `<button class="btn small ghost" data-pd="ckOpen" data-kind="${r.kind}" data-slot="${esc(r.slot)}" data-at="${r.at}">${r.c && CORE.isAnswered(r.c) ? "Edit" : "Answer"}</button>`}</span></li>`).join("")}</ul>`
+        : `<p class="muted pd-small" style="margin:0">${P.settings.email.enabled ? "No check-ins planned today." : `Switch on email check-ins in <button class="linkbtn" data-pd="sub" data-s="settings">Settings</button>, or check in here any time.`}</p>`}
     </div>`;
   }
   function excuseCtl(h, k) {
@@ -883,9 +992,15 @@ export function initPD(api) {
     return `<div class="pd-grid"><div class="pd-main">
       <div class="card"><div class="hd"><h3>On the line</h3></div>
         <p class="muted pd-small" style="margin:0 0 12px">Opt-in only. A chosen habit becomes a task on your existing £10 slip each day once it's met its minimum. No new or separate penalties. The first time you switch one on, you get ${CAL_DAYS} penalty-free calibration days. Switching off takes effect tomorrow, so today's bet stands. Mood, emotions and reflections never affect money.</p>
-        <ul class="pd-list">${BET_HABITS.map(h => `<li><span><b>${HABIT_NAME[h]}</b><br><span class="muted pd-small">${h === "affirmations" ? "Read all affirmations aloud" : `At least ${s[h === "meditation" ? "med" : "mob"].min} min`} · ${esc(betLine(h))}</span></span><label class="pd-switch"><input type="checkbox" data-pdf="bet" data-h="${h}" ${betRule(h).on ? "checked" : ""}><span>${betRule(h).on ? "On" : "Off"}</span></label></li>`).join("")}
-          <li><span><b>Personal promises</b><br><span class="muted pd-small">Use “Bet on it” on any single promise to add it to the slip.</span></span></li>
-          <li><span><b>Check-ins, morning intention, evening reflection</b><br><span class="muted pd-small">Available once email check-ins are connected (75% check-in default, 60-minute grace period).</span></span></li></ul>
+        <ul class="pd-list">${BET_HABITS.map(h => {
+          const ready = !EMAIL_HABITS.includes(h) || betRule(h).on || emailReady();
+          const what = { affirmations: "Read all affirmations aloud", meditation: `At least ${s.med.min} min`, mobility: `At least ${s.mob.min} min`,
+            checkins: `${s.ckRate}% of the day's scheduled check-ins, each within ${s.grace} min`, morning: `Answer the morning email within ${s.grace} min`, evening: `Answer the evening email within ${s.grace} min` }[h];
+          return `<li><span><b>${HABIT_NAME[h]}</b><br><span class="muted pd-small">${what} · ${ready ? esc(betLine(h)) : "Needs email check-ins connected first"}</span></span><label class="pd-switch"><input type="checkbox" data-pdf="bet" data-h="${h}" ${betRule(h).on ? "checked" : ""} ${ready ? "" : "disabled"}><span>${betRule(h).on ? "On" : "Off"}</span></label></li>`;
+        }).join("")}
+          <li><span><b>Personal promises</b><br><span class="muted pd-small">Use “Bet on it” on any single promise to add it to the slip.</span></span></li></ul>
+        <div class="pd-row"><label class="pd-lab">Check-ins needed (%)<input class="pd-mini-in" type="number" min="25" max="100" data-pdf="ckRate" value="${s.ckRate}"></label><label class="pd-lab">Grace period (min)<input class="pd-mini-in" type="number" min="0" max="240" data-pdf="grace" value="${s.grace}"></label></div>
+        <p class="muted pd-small" style="margin:8px 0 0">Emails that fail to send, and days when none were sent, are excused automatically. Late answers are still saved for reflection; they just don't count for the bet.</p>
       </div>
       <div class="card"><h3>Targets</h3>${tgt("med", "Meditation")}${tgt("mob", "Mobility")}</div>
       <div class="card"><h3>Pause</h3>
@@ -898,11 +1013,24 @@ export function initPD(api) {
         <input class="pd-full" maxlength="160" data-pdf="pause" data-f="reason" placeholder="Reason (optional)" value="${esc(s.pause.reason)}" aria-label="Pause reason">
       </div>
     </div><div class="side">
-      <div class="card"><h3>Schedule</h3><p class="muted pd-small">Used for the email check-ins in the next update.</p>
+      <div class="card"><div class="hd"><h3>Email check-ins</h3></div>
+        <label class="pd-check" style="margin-top:0"><input type="checkbox" data-pdf="email" data-f="enabled" ${s.email.enabled ? "checked" : ""}> Send the morning, two-hourly and evening emails</label>
+        <label class="pd-check"><input type="checkbox" data-pdf="email" data-f="confirm" ${s.email.confirm ? "checked" : ""}> Short confirmation after each reply</label>
+        <p class="pd-small" style="margin:12px 0 0">${esc(emailLine())}</p>
+        <p class="muted pd-small">Free: runs on your own Google account with Apps Script, sending from your Gmail to yourself. <a href="${EMAIL_SETUP_URL}" target="_blank" rel="noopener">Setup guide</a>. Your user ID for setup:</p>
+        <div class="pd-row" style="margin-top:0"><code class="pd-code">${esc(S.uid || "")}</code><button class="btn small ghost" data-pd="copyUid">Copy</button></div>
+        <div class="pd-acts"><button class="btn small ghost" data-pd="revoke">Revoke all email links</button></div>
+      </div>
+      <div class="card"><h3>Schedule</h3><p class="muted pd-small">The morning email goes at wake time, check-ins every ${s.interval / 60} h, the evening email at bedtime. Nothing is sent while you sleep.</p>
         <div class="pd-row"><label class="pd-lab">Wake<input type="time" data-pdf="sched" data-f="wake" value="${esc(s.wake)}"></label><label class="pd-lab">Bed<input type="time" data-pdf="sched" data-f="bed" value="${esc(s.bed)}"></label></div>
         <div class="pd-row"><label class="pd-lab">Check-in every<select data-pdf="sched" data-f="interval">${[60, 90, 120, 180, 240].map(m => `<option value="${m}" ${s.interval === m ? "selected" : ""}>${m / 60} h</option>`).join("")}</select></label>
           <label class="pd-lab">Weekly report<select data-pdf="sched" data-f="weeklyDay">${["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"].map((n, i) => `<option value="${i}" ${s.weeklyDay === i ? "selected" : ""}>${n}</option>`).join("")}</select></label></div>
         <label class="pd-lab">Timezone<select data-pdf="sched" data-f="tz">${tzs.map(z => `<option ${s.tz === z ? "selected" : ""}>${esc(z)}</option>`).join("")}</select></label>
+        <details class="pd-more" ${Object.keys(s.days).length ? "open" : ""}><summary>Different times on some days</summary>
+          <ul class="pd-list">${[1, 2, 3, 4, 5, 6, 0].map(d => { const o = s.days[d] || {}; return `<li><span>${["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d]}</span><span class="pd-pacts">
+            <input type="time" aria-label="Wake" data-pdf="dayT" data-d="${d}" data-f="wake" value="${esc(o.wake || "")}" ${o.off ? "disabled" : ""}><input type="time" aria-label="Bed" data-pdf="dayT" data-d="${d}" data-f="bed" value="${esc(o.bed || "")}" ${o.off ? "disabled" : ""}>
+            <label class="pd-check" style="margin:0"><input type="checkbox" data-pdf="dayT" data-d="${d}" data-f="off" ${o.off ? "checked" : ""}> No emails</label></span></li>`; }).join("")}</ul>
+          <p class="muted pd-small">Leave blank to use the times above.</p></details>
       </div>
       <div class="card"><h3>Privacy</h3>
         <label class="pd-check" style="margin-top:8px"><input type="checkbox" data-pdf="privacy" ${s.privacy ? "checked" : ""}> Privacy mode: emails will only be reminders, and answers go only through this site</label>
@@ -942,6 +1070,46 @@ export function initPD(api) {
       toast("Personal development data deleted. Defaults restored.");
     } catch (e) { toast("Couldn't delete everything. Check your connection and try again."); }
     P.armed = null; draw();
+  }
+
+  /* ---------- in-app check-in form ---------- */
+  function captureCk() {
+    if (!sheet || sheet.type !== "ck") return;
+    for (const el of document.querySelectorAll("#pdSheet [data-ck]")) {
+      const key = el.dataset.ck, v = el.value;
+      if (key.startsWith("rf_")) (sheet.data.reframePrompts ||= {})[key.slice(3)] = v;
+      else if (key === "customEmotions") sheet.data.customEmotions = v.split(",").map(x => x.trim()).filter(Boolean);
+      else sheet.data[key] = v;
+    }
+  }
+  function saveCk() {
+    captureCk();
+    const v = sheet.data, kind = sheet.kind === "manual" ? "checkin" : sheet.kind;
+    const r = CORE.cleanForm(kind, { ...v, customEmotions: (v.customEmotions || []).join(","), reframePrompts: v.reframePrompts || {} });
+    if (r.errors.length) { toast(r.errors[0]); return; }
+    const f = r.fields, cur = P.checkins[sheet.id] || { id: sheet.id, date: sheet.date, slot: sheet.slot, kind: sheet.kind, scheduledAt: sheet.at, createdAt: Date.now() };
+    const next = { ...cur, ...f };
+    for (const key of Object.keys(v)) if (typeof v[key] === "string" && !v[key].trim() && key !== "thoughtMode") next[key] = ""; // cleared answers stay cleared
+    if (v.mood == null) delete next.mood;
+    if (v.after == null) delete next.after;
+    next.emotions = f.emotions || []; next.customEmotions = f.customEmotions || []; next.reframePrompts = f.reframePrompts || {};
+    if (!CORE.isAnswered(next) && sheet.kind !== "manual" && !Object.keys(f).length) { toast("Nothing to save yet"); return; }
+    if (sheet.kind === "manual" && !next.mood) { toast("Add your mood to save a check-in"); return; }
+    if (cur.thought && next.thought !== cur.thought) next.thoughtHistory = [...(cur.thoughtHistory || []), { text: cur.thought, at: cur.submittedAt || null }].slice(-10);
+    if (!cur.submittedAt) { next.submittedAt = Date.now(); next.source = "app"; } else { next.editedAt = Date.now(); next.lastSource = "app"; }
+    P.checkins[sheet.id] = next;
+    api.queueWrite(P.refs.checkins.doc(sheet.id), next);
+    // Same as answering by email: the morning promise and hard thing feed today, the evening commitment becomes tomorrow's promise.
+    const plan = [];
+    if (sheet.kind === "morning" && f.promise) plan.push({ id: sheet.id + "_promise", type: "promise", date: sheet.date, text: f.promise.slice(0, 200) });
+    if (sheet.kind === "morning" && f.hard) plan.push({ id: sheet.id + "_challenge", type: "challenge", date: sheet.date, text: f.hard.slice(0, 200) });
+    if (sheet.kind === "evening" && f.commitment) plan.push({ id: sheet.id + "_commit", type: "promise", date: shift(sheet.date, 1), text: f.commitment.slice(0, 200) });
+    for (const it of plan) {
+      const d = day(it.date);
+      if (it.type === "promise" && !d.promises.some(x => x.id === it.id)) { d.promises.push({ id: it.id, text: it.text, kind: "promise", status: "open", at: Date.now(), doneAt: null, via: "app" }); saveDay(it.date); }
+      if (it.type === "challenge" && !d.challenge) { d.challenge = { text: it.text, status: "open", at: Date.now(), doneAt: null, grew: "" }; saveDay(it.date); }
+    }
+    closeSheet(); syncSlip(); draw(); toast("Check-in saved");
   }
 
   /* ---------- events ---------- */
@@ -987,7 +1155,8 @@ export function initPD(api) {
       case "medMins": P.medPick.mins = +el.dataset.v; draw(); break;
       case "mood": {
         const v = +el.dataset.v, name = el.dataset.name;
-        if (name === "before") { P.medPick.before = P.medPick.before === v ? null : v; draw(); }
+        if (name === "ckMood" || name === "ckAfter") { captureCk(); const f = name === "ckMood" ? "mood" : "after"; sheet.data[f] = sheet.data[f] === v ? null : v; drawSheet(); }
+        else if (name === "before") { P.medPick.before = P.medPick.before === v ? null : v; draw(); }
         else if (sheet) { sheet.after = sheet.after === v ? null : v; drawSheet(); }
         break;
       }
@@ -1049,6 +1218,13 @@ export function initPD(api) {
       case "exEdit": P.editEx = { ...P.library.exercises.find(x => x.id === rowId(el)) }; draw(); break;
       case "exCancel": P.editEx = null; draw(); break;
       case "stDel": { const id = rowId(el); if (P.armed !== id) { P.armed = id; draw(); break; } P.library.statements = P.library.statements.filter(s => s.id !== id); P.armed = null; saveLibrary(); draw(); break; }
+      case "ckNew": { const n = new Date(), slot = `${String(n.getHours()).padStart(2, "0")}:${String(n.getMinutes()).padStart(2, "0")}`; openSheet({ type: "ck", id: `${k}_m${slot.replace(":", "")}${rid().slice(0, 3)}`, kind: "manual", slot, date: k, at: Date.now(), data: {} }); break; }
+      case "ckOpen": { const id = rowId(el), c = P.checkins[id]; openSheet({ type: "ck", id, kind: el.dataset.kind, slot: el.dataset.slot, date: k, at: +el.dataset.at, data: c ? JSON.parse(JSON.stringify(c)) : {} }); break; }
+      case "ckEmo": { captureCk(); const e2 = el.dataset.v, l = sheet.data.emotions ||= []; const i = l.indexOf(e2); if (i >= 0) l.splice(i, 1); else l.push(e2); drawSheet(); break; }
+      case "ckMode": captureCk(); sheet.data.thoughtMode = el.dataset.v; drawSheet(); break;
+      case "ckSave": saveCk(); break;
+      case "copyUid": (navigator.clipboard ? navigator.clipboard.writeText(S.uid) : Promise.reject()).then(() => toast("User ID copied"), () => toast("Select the ID and copy it")); break;
+      case "revoke": P.settings.email.revokedBefore = Date.now(); saveSettings(); toast("All links in earlier emails are revoked"); break;
       case "exportJson": exportJson(); break;
       case "exportCsv": exportCsv(); break;
       case "wipe": if (P.armed !== "wipe") { P.armed = "wipe"; draw(); break; } wipe(); break;
@@ -1144,6 +1320,16 @@ export function initPD(api) {
         saveSettings(); break;
       }
       case "privacy": s.privacy = !!v; saveSettings(); break;
+      case "email": s.email[el.dataset.f] = !!v; saveSettings(); syncSlip(); draw(); return;
+      case "ckRate": s.ckRate = clampInt(v, 25, 100, s.ckRate); saveSettings(); syncSlip(); break;
+      case "grace": s.grace = clampInt(v, 0, 240, s.grace); saveSettings(); syncSlip(); break;
+      case "dayT": {
+        const dd = el.dataset.d, o = { ...(s.days[dd] || {}) };
+        if (el.dataset.f === "off") o.off = !!v; else if (/^\d{2}:\d{2}$/.test(v)) o[el.dataset.f] = v; else delete o[el.dataset.f];
+        if (!o.off) delete o.off;
+        if (Object.keys(o).length) s.days[dd] = o; else delete s.days[dd];
+        saveSettings(); draw(); return;
+      }
     }
   });
   document.addEventListener("focusout", e => {
@@ -1157,7 +1343,8 @@ export function initPD(api) {
     P.uid = uid;
     P.refs = {
       settings: api.docRef(`users/${uid}/pd/settings`), library: api.docRef(`users/${uid}/pd/library`),
-      days: api.colRef(`users/${uid}/pdDays`), weeks: api.colRef(`users/${uid}/pdWeeks`)
+      days: api.colRef(`users/${uid}/pdDays`), weeks: api.colRef(`users/${uid}/pdWeeks`),
+      checkins: api.colRef(`users/${uid}/checkins`), inbox: api.colRef(`users/${uid}/pdInbox`), status: api.docRef(`users/${uid}/pd/emailStatus`)
     };
     try {
       const [s, l, ds, ws] = await Promise.all([P.refs.settings.get(), P.refs.library.get(), P.refs.days.orderBy("date", "desc").limit(400).get(), P.refs.weeks.orderBy("week", "desc").limit(60).get()]);
@@ -1172,6 +1359,27 @@ export function initPD(api) {
       return;
     }
     P.loaded = true;
+    // Email data is separate so Grow still works if the newer rules haven't been published yet.
+    try {
+      const [cs, ib, es] = await Promise.all([P.refs.checkins.orderBy("date", "desc").limit(500).get(), P.refs.inbox.get(), P.refs.status.get()]);
+      for (const x of cs.docs) P.checkins[x.id] = { id: x.id, ...x.data() };
+      P.emailStatus = es.exists ? es.data() : null;
+      applyInbox(ib.docs.map(x => ({ id: x.id, ...x.data() })));
+      P.refs.checkins.orderBy("date", "desc").limit(500).onSnapshot(snap => {
+        let dirty = false;
+        for (const c of snap.docChanges()) {
+          if (api.busy(P.refs.checkins.doc(c.doc.id).path)) continue;
+          if (c.type === "removed") delete P.checkins[c.doc.id]; else P.checkins[c.doc.id] = { id: c.doc.id, ...c.doc.data() };
+          dirty = true;
+        }
+        if (dirty) { syncSlip(); if (!sheet) draw(true); }
+      }, () => {});
+      P.refs.inbox.onSnapshot(snap => {
+        const items = snap.docChanges().filter(c => c.type !== "removed").map(c => ({ id: c.doc.id, ...c.doc.data() }));
+        if (items.length) applyInbox(items);
+      }, () => {});
+      P.refs.status.onSnapshot(snap => { if (snap.exists) { P.emailStatus = snap.data(); if (!sheet) draw(true); } }, () => {});
+    } catch (e) { P.emailError = (e && e.code) || "unavailable"; }
     onSettled();
     const live = (ref, apply) => ref.onSnapshot(snap => {
       if (api.busy(ref.path) || !snap.exists) return;
@@ -1200,5 +1408,5 @@ export function initPD(api) {
   function openFromSlip(h) { P.sub = h === "affirmations" ? "affirmations" : h === "meditation" ? "meditate" : "mobility"; api.setTab("grow"); }
   function excuse(h) { P.sub = "today"; api.setTab("grow"); openSheet({ type: "excuse", h }); }
 
-  return { load, render: draw, syncSlip, onSettled, openFromSlip, excuse, get loaded() { return P.loaded; } };
+  return { load, render: draw, syncSlip, onSettled, holdSettle, openFromSlip, excuse, get loaded() { return P.loaded; } };
 }
