@@ -10,6 +10,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Big+Shoulders+Display:wght@700;800;900&family=Instrument+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="pd.css?v=1">
 <style>
 /* Layout: a bookmaker's bet slip as the daily to-do, with the "you owe" tenner beside it; progress and ledger as tabs. */
 :root {
@@ -341,6 +342,7 @@ main { padding-block: 24px 64px; }
     </a>
     <nav class="tabs" id="tabs" role="tablist" hidden>
       <button class="tab" role="tab" id="tab-today" data-tab="today" aria-selected="true">Today</button>
+      <button class="tab" role="tab" id="tab-grow" data-tab="grow" aria-selected="false">Grow</button>
       <button class="tab" role="tab" id="tab-progress" data-tab="progress" aria-selected="false">Progress</button>
       <button class="tab" role="tab" id="tab-board" data-tab="board" aria-selected="false"><span class="long">Leaderboard</span><span class="short">Board</span></button>
       <button class="tab" role="tab" id="tab-ledger" data-tab="ledger" aria-selected="false">Ledger</button>
@@ -395,6 +397,7 @@ main { padding-block: 24px 64px; }
 <main class="wrap" id="app" hidden>
   <div id="banner"></div>
   <section id="view-today" class="view"></section>
+  <section id="view-grow" class="view" hidden></section>
   <section id="view-progress" class="view" hidden></section>
   <section id="view-board" class="view" hidden></section>
   <section id="view-ledger" class="view" hidden></section>
@@ -408,10 +411,11 @@ main { padding-block: 24px 64px; }
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getAuth, onAuthStateChanged, GoogleAuthProvider, signInWithPopup, signInWithEmailAndPassword, createUserWithEmailAndPassword, sendPasswordResetEmail, updateProfile, signOut } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
 import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, doc as fdoc, collection as fcol, query as fquery, orderBy as forderBy, limit as flimit, getDoc, getDocs, setDoc, deleteDoc, onSnapshot as fsnap } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+import { initPD } from "./pd.js?v=1";
 (() => {
 "use strict";
 const STAKE = 10, REWARD = 1;
-const TABS = ["today", "progress", "board", "ledger"];
+const TABS = ["today", "grow", "progress", "board", "ledger"];
 const REASONS = ["Ran out of time", "Too tired", "Got distracted", "Something came up", "Took on too much", "Forgot", "Felt unwell"];
 const ICON = {
   check: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M3 8.5l3 3 7-7"/></svg>',
@@ -473,9 +477,10 @@ const saveProfile = () => { queueWrite(S.profileRef, S.profile); scheduleBoard()
 
 /* ---------- leaderboard: a public scorecard per player (numbers only, never task text) ---------- */
 const BOARD = { ref: null, col: null, rows: [], unsub: null, error: false, sort: "streak", editing: false, last: null, timer: null, writing: false, again: false };
+const counted = d => (d ? d.tasks : []).filter(t => !t.excused);
 const boardName = () => (S.profile.board.name || (S.authName || "").split(" ")[0] || "").trim().slice(0, 30);
 function boardEntry() {
-  const st = stats(), d = S.days[S.todayKey], t = d ? d.tasks : [];
+  const st = stats(), d = S.days[S.todayKey], t = counted(d);
   return {
     name: boardName() || "Player", photo: S.authPhoto || "",
     streak: st.cur, streakEnd: st.curEnd || "", best: st.best,
@@ -531,7 +536,7 @@ function normDay(k, d) {
 
 /* ---------- game rules ---------- */
 function liveOutcome(d) {
-  const t = d ? d.tasks : [];
+  const t = counted(d);
   if (!t.length) return "empty";
   if (t.some(x => x.missed)) return "lost";
   if (t.every(x => x.done)) return "won";
@@ -544,13 +549,14 @@ function outcomeOf(k) {
   if (k === S.todayKey) { const o = liveOutcome(d); return o === "won" || o === "lost" ? o : null; }
   return null;
 }
-const needsReason = d => d.settled && d.outcome === "lost" && d.tasks.some(t => !t.done && !t.reason);
+const needsReason = d => d.settled && d.outcome === "lost" && d.tasks.some(t => !t.done && !t.reason && !t.excused);
 
 function settlePast() {
   for (const [k, d] of Object.entries(S.days)) {
     if (k < S.todayKey && !d.settled) {
       d.settled = true; d.stake = STAKE; d.reward = REWARD; d.settledAt = Date.now();
-      d.outcome = !d.tasks.length ? "void" : d.tasks.every(t => t.done) ? "won" : "lost";
+      const live = counted(d);
+      d.outcome = !live.length ? "void" : live.every(t => t.done) ? "won" : "lost";
       saveDay(k);
     }
   }
@@ -570,7 +576,7 @@ function stats() {
     if (d.settled) {
       if (d.outcome === "won") { won++; earned += d.reward; }
       if (d.outcome === "lost") { lost++; owed += d.stake; }
-      tAll += d.tasks.length; tDone += d.tasks.filter(t => t.done).length;
+      tAll += counted(d).length; tDone += counted(d).filter(t => t.done).length;
     }
   }
   const paidCash = S.profile.payments.filter(p => p.method !== "winnings").reduce((a, p) => a + p.amount, 0);
@@ -604,6 +610,7 @@ function addTask(text) {
 function findTask(id) { return today().tasks.find(t => t.id === id); }
 function toggleDone(id) {
   const t = findTask(id); if (!t) return;
+  if (t.pd) { PD.openFromSlip(t.pd); return; }
   if (t.missed) { t.missed = false; delete t.reason; delete t.reasonTag; t.done = true; }
   else t.done = !t.done;
   saveDay(S.todayKey); renderToday();
@@ -634,7 +641,7 @@ function toggleRepeat(id) {
 }
 function carryOver(k) {
   const prev = S.days[k];
-  const left = prev.tasks.filter(t => !t.done);
+  const left = prev.tasks.filter(t => !t.done && !t.pd);
   const have = new Set(today().tasks.map(t => t.text));
   for (const t of left) if (!have.has(t.text)) today().tasks.push({ id: rid(), text: t.text, done: false });
   saveDay(S.todayKey); renderToday();
@@ -657,6 +664,7 @@ function renderAll() {
   for (const v of TABS) $("#view-" + v).hidden = v !== S.tab;
   renderBanner();
   if (S.tab === "today") renderToday();
+  if (S.tab === "grow") PD.render();
   if (S.tab === "progress") renderProgress();
   if (S.tab === "board") { watchBoard(); renderBoard(); }
   if (S.tab === "ledger") renderLedger();
@@ -686,10 +694,10 @@ function renderToday() {
   if (S.tab !== "today") return;
   const d = S.days[S.todayKey] || normDay(S.todayKey);
   const o = liveOutcome(d), st = stats();
-  const done = d.tasks.filter(t => t.done).length;
+  const done = counted(d).filter(t => t.done).length;
   const statusPill = {
     empty: `<span class="pill">No bet yet</span>`,
-    live: `<span class="pill live">In play · ${done}/${d.tasks.length}</span>`,
+    live: `<span class="pill live">In play · ${done}/${counted(d).length}</span>`,
     won: `<span class="pill won">All done · +${money(REWARD)} at midnight</span>`,
     lost: `<span class="pill lost">Lost · ${money(STAKE)} owed at midnight</span>`
   }[o];
@@ -698,7 +706,11 @@ function renderToday() {
 
   const taskRows = d.tasks.map(t => {
     const rep = S.profile.daily.includes(t.text);
-    const cls = t.done ? "done" : t.missed ? "missed" : "";
+    const cls = (t.done ? "done" : t.missed ? "missed" : t.excused ? "excused" : "") + (t.pd ? " pdtask" : "");
+    if (t.pd) return `<li class="task ${cls}" data-id="${t.id}">
+      <button class="check" data-act="toggle" aria-label="Open ${esc(t.text)} in Grow" title="Logged in Grow">${t.missed ? ICON.x : ICON.check}</button>
+      <span class="ttext">${esc(t.text)}${t.excused ? `<span class="why exc">Excused: ${esc(t.excused)}</span>` : t.missed ? `<span class="why">Couldn't do it: ${esc(t.reason)}</span>` : ""}</span>
+    </li>`;
     return `<li class="task ${cls}" data-id="${t.id}">
       <button class="check" data-act="toggle" aria-label="${t.done ? "Mark not done" : "Mark done"}: ${esc(t.text)}">${t.missed ? ICON.x : ICON.check}</button>
       <span class="ttext">${esc(t.text)}${t.missed ? `<span class="why">Couldn't do it: ${esc(t.reason)}</span>` : ""}</span>
@@ -803,8 +815,8 @@ function renderProgress() {
     const d = S.days[k], oc = outcomeOf(k) || (k === tKey ? "live" : "void");
     const amt = oc === "won" ? `<span class="amt pos">+${money(d.reward)}</span>` : oc === "lost" ? `<span class="amt neg">−${money(d.stake)}</span>` : `<span class="amt muted">–</span>`;
     const pill = { won: `<span class="pill won">Won</span>`, lost: `<span class="pill lost">Lost</span>`, live: `<span class="pill live">Today</span>`, void: `<span class="pill">No bet</span>` }[oc];
-    const items = d.tasks.map(t => { const open = !t.done && !t.missed && k === tKey; return `<li><span class="m ${t.done ? "y" : open ? "" : "n"}">${t.done ? "✓" : open ? "○" : "✕"}</span><span>${esc(t.text)}${!t.done && t.reason ? `<em>${esc(t.reason)}</em>` : ""}</span></li>`; }).join("");
-    return `<details ${k === tKey ? "open" : ""}><summary><span class="d">${fmtDay(k, { weekday: "short", day: "numeric", month: "short", year: k.slice(0, 4) === tKey.slice(0, 4) ? undefined : "numeric" })}</span><span class="cnt">${d.tasks.filter(t => t.done).length}/${d.tasks.length} done</span>${pill}${amt}</summary>
+    const items = d.tasks.map(t => { if (t.excused && !t.done) return `<li><span class="m">–</span><span>${esc(t.text)}<em>Excused: ${esc(t.excused)}</em></span></li>`; const open = !t.done && !t.missed && k === tKey; return `<li><span class="m ${t.done ? "y" : open ? "" : "n"}">${t.done ? "✓" : open ? "○" : "✕"}</span><span>${esc(t.text)}${!t.done && t.reason ? `<em>${esc(t.reason)}</em>` : ""}</span></li>`; }).join("");
+    return `<details ${k === tKey ? "open" : ""}><summary><span class="d">${fmtDay(k, { weekday: "short", day: "numeric", month: "short", year: k.slice(0, 4) === tKey.slice(0, 4) ? undefined : "numeric" })}</span><span class="cnt">${counted(d).filter(t => t.done).length}/${counted(d).length} done</span>${pill}${amt}</summary>
       <ul>${items}</ul>${needsReason(d) ? `<p style="margin:0 0 12px"><button class="btn small" data-act="reasonDay" data-k="${k}">Log why</button></p>` : ""}</details>`;
   }).join("") || `<p class="muted" style="margin:6px 0">${keys.length ? "No days match this filter." : "Your settled days will be listed here. Finish today's slip to log your first one."}</p>`;
 
@@ -994,7 +1006,7 @@ function commitSheet() {
 function nextInQueue() {
   const k = Object.keys(S.days).sort().find(k => needsReason(S.days[k]));
   if (!k) return false;
-  const ids = S.days[k].tasks.filter(t => !t.done && !t.reason).map(t => t.id);
+  const ids = S.days[k].tasks.filter(t => !t.done && !t.reason && !t.excused).map(t => t.id);
   openReasons(k, ids, "day");
   return true;
 }
@@ -1072,7 +1084,7 @@ document.addEventListener("click", e => {
     case "openQueue": S.queueSnoozed = false; nextInQueue(); break;
     case "reasonDay": {
       const d = S.days[el.dataset.k];
-      openReasons(el.dataset.k, d.tasks.filter(t => !t.done && !t.reason).map(t => t.id), "day"); break;
+      openReasons(el.dataset.k, d.tasks.filter(t => !t.done && !t.reason && !t.excused).map(t => t.id), "day"); break;
     }
     case "rmPay": {
       if (S.armedPay === el.dataset.id) {
@@ -1130,6 +1142,13 @@ function setTab(t) {
   try { localStorage.setItem("tpb-tab", t); } catch (_) {}
   render(); window.scrollTo({ top: 0 });
 }
+
+/* ---------- Grow (personal development, pd.js) ---------- */
+const PD = initPD({
+  S, esc, rid, dkey, parseKey, addDays, fmtDay, toast, busy, queueWrite, saveDay, today, setTab,
+  docRef: p => docRef(p), colRef: p => colRef(p),
+  openMissed: (k, id) => openReasons(k, [id], "single")
+});
 
 /* ---------- boot ---------- */
 function gate(msg, loading) {
@@ -1283,7 +1302,8 @@ async function loadApp(uid) {
   who.querySelector("span").textContent = S.me.name || "";
   who.querySelector("img").src = S.me.avatarUrl;
 
-  settlePast(); ensureToday();
+  await PD.load(uid); // never throws: on failure Grow shows an error and the slip carries on as before
+  settlePast(); PD.onSettled(); ensureToday(); PD.syncSlip();
   S.lastOutcome = liveOutcome(S.days[S.todayKey]);
   render();
   nextInQueue();
@@ -1312,7 +1332,7 @@ async function loadApp(uid) {
     const cd = $("#countdown"); if (cd) cd.textContent = timeLeft();
     const k = dkey();
     if (k !== S.todayKey) {
-      S.todayKey = k; settlePast(); ensureToday(); scheduleBoard();
+      S.todayKey = k; settlePast(); PD.onSettled(); ensureToday(); PD.syncSlip(); scheduleBoard();
       S.lastOutcome = liveOutcome(S.days[k]); render();
       if (!sheet) nextInQueue();
     }

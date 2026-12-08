@@ -7,6 +7,16 @@ service cloud.firestore {
       match /days/{day} {
         allow read, write: if request.auth != null && request.auth.uid == uid;
       }
+      // Grow (personal development): settings/library, daily records and weekly reflections. Private to the player.
+      match /pd/{doc} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+      match /pdDays/{day} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
+      match /pdWeeks/{week} {
+        allow read, write: if request.auth != null && request.auth.uid == uid;
+      }
     }
     // Leaderboard scorecards (numbers only): any signed-in player can read,
     // each player can only write or remove their own.
